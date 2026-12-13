@@ -10,7 +10,7 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionProjectionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import {
   type ArchivedFilter,
-  currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
+  currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, filterSessionList, orderByRecency, sessionSearchIndex, owningGroupKey,
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
 } from '../src/client/tree.ts'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
@@ -108,6 +108,21 @@ const rowState = (options: {
   archivedFilter: options.archivedFilter ?? 'default' as const,
 })
 const noRows = rowState()
+
+describe('Session browser scope', () => {
+  it('preserves the default catalog and filters groups and flat rows without mutating it', () => {
+    const source = list(summary('personal', 10), summary('creative', 20))
+    expect(filterSessionList(source, null)).toBe(source)
+    const scoped = filterSessionList(source, [sid('creative')])
+    expect(scoped.ids).toEqual([sid('creative')])
+    expect(Object.keys(scoped.byId)).toEqual(['creative'])
+    expect(deriveFlat(scoped, source.ids, noRows, noAttention).map(row => row.id)).toEqual([sid('creative')])
+    expect(deriveGroups(scoped, [workspace('shared', ['personal', 'creative'])], noRows, noAttention,
+      view(['shared']))[0]?.sessions.map(row => row.id)).toEqual([sid('creative')])
+    expect(filterSessionList(source, []).ids).toEqual([])
+    expect(source.ids).toEqual([sid('personal'), sid('creative')])
+  })
+})
 
 describe('owningGroupKey', () => {
   it('returns the owning Workspace id or the Ungrouped key', () => {

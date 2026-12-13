@@ -40,6 +40,9 @@ export interface StartSessionOptions extends DraftInitializationOptions {
 
 /** Workspace archive and directory operations consumed by Client UI domains. */
 export interface UiWorkspace {
+  /** Browser-only Session visibility; null preserves the complete catalog. */
+  readonly sessionBrowserScope: ObservableSnapshot<readonly SessionId[] | null>
+  setSessionBrowserScope(sessionIds: readonly SessionId[] | null): void
   /**
    * Select a Session and show its Conversation as one UI navigation action.
    * @param target - known Session identity or durable direct-parent subagent address to display.
@@ -173,6 +176,14 @@ export class DirectoryBrowseError extends Error {
 
 /** Implements Workspace archive and directory UI operations. */
 class UiWorkspaceService extends Service implements UiWorkspace {
+  readonly sessionBrowserScope = createSnapshotStore<readonly SessionId[] | null>(null)
+
+  setSessionBrowserScope(sessionIds: readonly SessionId[] | null): void {
+    const previous = this.sessionBrowserScope.getSnapshot()
+    if (previous === sessionIds || (previous !== null && sessionIds !== null
+      && previous.length === sessionIds.length && previous.every((id, index) => id === sessionIds[index]))) return
+    this.sessionBrowserScope.set(sessionIds === null ? null : [...sessionIds])
+  }
   /** The latest in-flight connection per Workspace; a request joins it only when both name the same preset. */
   private readonly connecting = new Map<WorkspaceId, {
     readonly agentPreset: string | undefined

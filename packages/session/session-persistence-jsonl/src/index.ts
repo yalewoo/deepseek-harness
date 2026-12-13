@@ -57,6 +57,7 @@ import {
   type JsonlPhysicalIdentity,
   type PreparedJsonlMigration,
 } from './generation.ts'
+import { EncryptedRecordCodec } from './record-codec.ts'
 
 /** Logical JSONL history retained until its destination commits under write ownership. */
 interface LegacySessionSnapshot {
@@ -115,6 +116,10 @@ export interface Config {
   root: string
   /** Physical encoding; defaults to checksummed Zstandard frames. */
   compression?: JsonlCompression
+  /** Environment variable containing the user token for physical-record encryption. */
+  encryptionKeyEnv?: string
+  /** Product-specific derivation context; required with `encryptionKeyEnv`. */
+  encryptionContext?: string
   /**
    * Maximum directory, header, and stat reads in flight across all concurrent
    * listings of this backend (`list()`, the root encoding check, and historical
@@ -353,6 +358,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * Queued tasks of a cancelled listing run and reject at their signal check.
    */
   private readonly listLimit: LimitFunction
+  private readonly recordCodec: EncryptedRecordCodec | undefined
   private rootEncodingCheck: Promise<void> | undefined
   private readonly generationFormat: Omit<JsonlGenerationFormatAdapter, 'createRestore'>
   /**
@@ -398,6 +404,12 @@ export class JsonlSessionPersistence extends SessionPersistence {
     this.root = resolve(config.root)
     this.compression = config.compression ?? DEFAULT_COMPRESSION
     this.listLimit = pLimit(config.listConcurrency ?? DEFAULT_LIST_CONCURRENCY)
+    if ((config.encryptionKeyEnv === undefined) !== (config.encryptionContext === undefined)) {
+      throw new Error('session-persistence-jsonl: encryptionKeyEnv and encryptionContext must be configured together')
+    }
+    this.recordCodec = config.encryptionKeyEnv === undefined
+      ? undefined
+      : new EncryptedRecordCodec({ keyEnv: config.encryptionKeyEnv, context: config.encryptionContext as string })
     this.generationFormat = {
       currentVersion: sessionFormatCatalog.currentVersion,
       encodeHeader: (header, inheritedEventCount) =>
@@ -924,6 +936,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
     revision: PersistenceRevision,
     signal?: AbortSignal,
   ): Promise<CurrentStoredLog> {
+    const physicalBytes = buffer.byteLength
+    const decoded = this.recordCodec?.decode(buffer)
+    if (decoded !== undefined) buffer = decoded.bytes
     let parsed: {
       meta: SessionHeader
       inheritedEventCount: SessionLogOffsetType
@@ -965,6 +980,10 @@ export class JsonlSessionPersistence extends SessionPersistence {
     assertStoredId(expectedId, parsed.meta)
     const location = this.locate(parsed.meta)
     validateStoredEvents(parsed.meta, parsed.events, location)
+    if (decoded !== undefined) {
+      parsed.tornTruncateTo = decoded.committedBytes < physicalBytes ? decoded.committedBytes : undefined
+      parsed.recoveredTail = []
+    }
     const { events, ...rest } = parsed
     const stored: CurrentStoredLog = {
       status: 'current',
@@ -1313,9 +1332,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
   ): Promise<GenerationHeader | undefined> {
     let first: string | undefined
     try {
-      first = this.compression === 'zstd'
-        ? await this.readFirstZstdLine(selected.sourcePath, signal)
-        : await this.readFirstLine(selected.sourcePath, signal)
+      if (this.recordCodec !== undefined) {
+        first = await this.readFirstEncryptedLine(selected.sourcePath, signal)
+      } else {
+        first = this.compression === 'zstd'
+          ? await this.readFirstZstdLine(selected.sourcePath, signal)
+          : await this.readFirstLine(selected.sourcePath, signal)
+      }
     } catch (error: unknown) {
       signal?.throwIfAborted()
       if (isENOENT(error)) return undefined
@@ -1513,20 +1536,21 @@ export class JsonlSessionPersistence extends SessionPersistence {
     events: readonly SessionEvent[],
   ): Promise<Buffer | string> {
     const header = JSON.stringify(toHeaderLine(meta, meta.isSeeded ? inheritedEventCount : undefined)) + '\n'
-    if (events.length === 0) {
-      return this.compression === 'none' ? header : compressZstdFrame(header)
-    }
+    const headerRecord = this.compression === 'none' ? Buffer.from(header) : await compressZstdFrame(header)
+    if (events.length === 0) return this.recordCodec?.encode(headerRecord) ?? headerRecord
     const body = eventLines(events) + '\n'
-    if (this.compression === 'none') return header + body
-    const headerFrame = await compressZstdFrame(header)
-    const eventFrame = await compressZstdFrame(body)
-    return Buffer.concat([headerFrame, eventFrame])
+    const eventRecord = this.compression === 'none' ? Buffer.from(body) : await compressZstdFrame(body)
+    if (this.recordCodec !== undefined) {
+      return Buffer.concat([this.recordCodec.encode(headerRecord), this.recordCodec.encode(eventRecord)])
+    }
+    return Buffer.concat([headerRecord, eventRecord])
   }
 
   /** Encode one durable append batch in the configured physical representation. */
   private async encodeEventBatch(events: readonly SessionEvent[]): Promise<Buffer | string> {
     const body = eventLines(events) + '\n'
-    return this.compression === 'zstd' ? compressZstdFrame(body) : body
+    const record = this.compression === 'zstd' ? await compressZstdFrame(body) : Buffer.from(body)
+    return this.recordCodec?.encode(record) ?? record
   }
 
   /** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
@@ -1662,6 +1686,34 @@ export class JsonlSessionPersistence extends SessionPersistence {
             { cause: error },
           )
         }
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /** Read, authenticate, and decode only the first encrypted physical record. */
+  private async readFirstEncryptedLine(path: string, signal?: AbortSignal): Promise<string | undefined> {
+    const codec = this.recordCodec
+    /* v8 ignore next -- callers select this path only when encryption is configured. */
+    if (codec === undefined) throw new Error('encrypted session record codec is unavailable')
+    signal?.throwIfAborted()
+    const handle = await open(path, 'r')
+    try {
+      let content = Buffer.alloc(0)
+      const chunk = Buffer.alloc(8192)
+      for (;;) {
+        signal?.throwIfAborted()
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
+        signal?.throwIfAborted()
+        if (bytesRead === 0) return undefined
+        content = Buffer.concat([content, chunk.subarray(0, bytesRead)])
+        const length = codec.firstRecordLength(content)
+        if (length === undefined || content.length < length) continue
+        const record = codec.decode(content.subarray(0, length)).bytes
+        const plaintext = this.compression === 'zstd' ? await decompressZstdFrame(record) : record
+        assertZstdHeaderFrame(plaintext)
+        return plaintext.subarray(0, -1).toString('utf8')
       }
     } finally {
       await handle.close()
@@ -1955,6 +2007,8 @@ export const name = 'session-persistence-jsonl'
 export const Config: z<Config> = z.object({
   root: z.string().required(),
   compression: JsonlCompressionSchema,
+  encryptionKeyEnv: z.string(),
+  encryptionContext: z.string(),
   listConcurrency: z.natural().min(1).default(DEFAULT_LIST_CONCURRENCY),
 })
 

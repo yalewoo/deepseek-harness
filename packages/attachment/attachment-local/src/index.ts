@@ -18,12 +18,17 @@ import type {
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { NormalizationPolicy } from './normalization.ts'
 import { CompressionLimiter, compressionFailure } from './compression-limiter.ts'
-import { commitPreparedImageFile, normalizedImagePath, prepareImageFile, readImageFile, validateImageFile } from './store.ts'
 import {
-  readFileStreamVerbatim, saveFileStreamVerbatim, saveFileVerbatim, storedFilePath,
+  commitPreparedEncryptedImageFile, commitPreparedImageFile, normalizedImagePath, prepareImageFile,
+  readEncryptedImageFile, readImageFile, validateImageFile,
+} from './store.ts'
+import {
+  readEncryptedFileStream, readFileStreamVerbatim, saveEncryptedFile, saveEncryptedFileStream,
+  saveFileStreamVerbatim, saveFileVerbatim, storedFilePath,
 } from './file-store.ts'
 import { readRequestImageFile, requestImageVariantId } from './request-image.ts'
 import type { RequestImageResizePolicy } from './request-image.ts'
+import { AttachmentCipher } from './attachment-crypto.ts'
 
 export { canPassThroughNormalization, normalizeImage } from './normalization.ts'
 export type { NormalizedImage, NormalizationPolicy } from './normalization.ts'
@@ -31,6 +36,7 @@ export { commitPreparedImageFile, prepareImageFile, readImageFile, saveImageFile
 export type { PreparedImageFile } from './store.ts'
 export { readRequestImageFile, requestImageVariantId } from './request-image.ts'
 export type { RequestImageResizePolicy } from './request-image.ts'
+export { AttachmentCipher } from './attachment-crypto.ts'
 
 /** Default maximum encoded bytes for one submitted image; oversized sources are refused, not shrunk. */
 export const DEFAULT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
@@ -95,6 +101,10 @@ export interface Config {
   requestImageMinShrinkFactor?: number
   /** Fraction of the hard byte limit used to estimate the next request-image size; in (0, 1]. Default: 0.95. */
   requestImageByteHeadroom?: number
+  /** Environment variable containing the user token for attachment encryption. */
+  encryptionKeyEnv?: string
+  /** Product-specific derivation context; required with `encryptionKeyEnv`. */
+  encryptionContext?: string
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -172,6 +182,8 @@ export class LocalAttachmentStore extends AttachmentStore {
     requestImageByteHeadroom: z.number().min(Number.MIN_VALUE).max(1).default(DEFAULT_REQUEST_IMAGE_BYTE_HEADROOM),
     imageCompressionConcurrency: z.number().step(1).min(1).max(MAX_IMAGE_COMPRESSION_CONCURRENCY)
       .default(DEFAULT_IMAGE_COMPRESSION_CONCURRENCY),
+    encryptionKeyEnv: z.string(),
+    encryptionContext: z.string(),
   })
 
   /** Absolute versioned storage root. */
@@ -184,6 +196,7 @@ export class LocalAttachmentStore extends AttachmentStore {
   private readonly requestImageResizePolicy: Readonly<RequestImageResizePolicy>
   private readonly cacheRoot: string
   private readonly compression: CompressionLimiter
+  private readonly cipher: AttachmentCipher | undefined
   private readonly requestInflight = new Map<string, SharedRequest<RequestImageAttachment>>()
 
   constructor(ctx: Context, config: Config) {
@@ -223,6 +236,12 @@ export class LocalAttachmentStore extends AttachmentStore {
     }
     this.imageCompressionConcurrency = compressionConcurrency
     this.compression = new CompressionLimiter(compressionConcurrency)
+    if ((config.encryptionKeyEnv === undefined) !== (config.encryptionContext === undefined)) {
+      throw new Error('attachment-local: encryptionKeyEnv and encryptionContext must be configured together')
+    }
+    this.cipher = config.encryptionKeyEnv === undefined
+      ? undefined
+      : new AttachmentCipher({ keyEnv: config.encryptionKeyEnv, context: config.encryptionContext as string })
   }
 
   async validateImage(input: SaveImageAttachment): Promise<void> {
@@ -235,7 +254,9 @@ export class LocalAttachmentStore extends AttachmentStore {
       () => prepareImageFile(input, this.imageLimits, this.normalizationPolicy),
     )))
     const refs: ImageAttachmentRef[] = []
-    for (const image of prepared) refs.push(await commitPreparedImageFile(this.root, image))
+    for (const image of prepared) refs.push(await (this.cipher === undefined
+      ? commitPreparedImageFile(this.root, image)
+      : commitPreparedEncryptedImageFile(this.root, image, this.cipher)))
     return refs
   }
 
@@ -243,31 +264,41 @@ export class LocalAttachmentStore extends AttachmentStore {
     const prepared = await this.compression.run(
       () => prepareImageFile(input, this.imageLimits, this.normalizationPolicy),
     )
-    return commitPreparedImageFile(this.root, prepared)
+    return this.cipher === undefined
+      ? commitPreparedImageFile(this.root, prepared)
+      : commitPreparedEncryptedImageFile(this.root, prepared, this.cipher)
   }
 
   async readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment> {
-    return readImageFile(this.root, ref, signal)
+    return this.cipher === undefined
+      ? readImageFile(this.root, ref, signal)
+      : readEncryptedImageFile(this.root, ref, this.cipher, signal)
   }
 
-  override imageHostPath(ref: ImageAttachmentRef): string {
-    return normalizedImagePath(this.root, ref)
+  override imageHostPath(ref: ImageAttachmentRef): string | undefined {
+    return this.cipher === undefined ? normalizedImagePath(this.root, ref) : undefined
   }
 
   override async saveFile(input: SaveFileAttachment): Promise<FileAttachmentRef> {
-    return saveFileVerbatim(this.root, input)
+    return this.cipher === undefined
+      ? saveFileVerbatim(this.root, input)
+      : saveEncryptedFile(this.root, input, this.cipher)
   }
 
   override async saveFileStream(input: SaveFileStreamAttachment): Promise<FileAttachmentRef> {
-    return saveFileStreamVerbatim(this.root, input)
+    return this.cipher === undefined
+      ? saveFileStreamVerbatim(this.root, input)
+      : saveEncryptedFileStream(this.root, input, this.cipher)
   }
 
   override readFileStream(ref: FileAttachmentRef, signal?: AbortSignal): AsyncIterable<Uint8Array> {
-    return readFileStreamVerbatim(this.root, ref, signal)
+    return this.cipher === undefined
+      ? readFileStreamVerbatim(this.root, ref, signal)
+      : readEncryptedFileStream(this.root, ref, this.cipher, signal)
   }
 
-  override fileHostPath(ref: FileAttachmentRef): string {
-    return storedFilePath(this.root, ref)
+  override fileHostPath(ref: FileAttachmentRef): string | undefined {
+    return this.cipher === undefined ? storedFilePath(this.root, ref) : undefined
   }
 
   override async readImageRequest(
@@ -300,6 +331,7 @@ export class LocalAttachmentStore extends AttachmentStore {
           target,
           this.requestImageResizePolicy,
           sharedSignal,
+          this.cipher,
         )
         return request
       }))

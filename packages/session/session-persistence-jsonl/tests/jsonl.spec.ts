@@ -24,6 +24,7 @@ import { LIVE_WRITE_BATCH_MAX_DELAY_MS, type JsonlSessionHandle, type JsonlHandl
 import { JsonlGenerationSourceChangedError } from '../src/generation.ts'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { EncryptedRecordCodec } from '../src/record-codec.ts'
 
 const statRace = vi.hoisted(() => ({
   path: undefined as string | undefined,
@@ -365,6 +366,42 @@ runPersistenceContract('jsonl-none', async () => {
     },
   }
 })
+
+for (const compression of ['none', 'zstd'] as const) {
+  runPersistenceContract(`jsonl-encrypted-${compression}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-jsonl-encrypted-'))
+    const keyEnv = 'DSH_JSONL_CONTRACT_TOKEN'
+    const previousToken = process.env[keyEnv]
+    process.env[keyEnv] = 'synthetic-encryption-contract-token'
+    const context = 'dsh-image/sessions/contract'
+    const codec = new EncryptedRecordCodec({ keyEnv, context })
+    const instance = async (): Promise<{ persistence: SessionPersistence; dispose: () => Promise<void> }> => {
+      const ctx = new Context()
+      const fiber = await ctx.plugin(JsonlSessionPersistence, {
+        root: dir, compression, encryptionKeyEnv: keyEnv, encryptionContext: context,
+      })
+      return { persistence: ctx.sessionPersistence, dispose: async () => { await fiber.dispose() } }
+    }
+    const primary = await instance()
+    return {
+      persistence: primary.persistence,
+      reopen: instance,
+      corruptTail: async (id, cwd) => {
+        const record = codec.encode('incomplete append')
+        await appendFile(logPath(dir, cwd, id, compression), record.subarray(0, record.length - 1))
+      },
+      dispose: async () => {
+        try {
+          await primary.dispose()
+          await rm(dir, { recursive: true, force: true })
+        } finally {
+          if (previousToken === undefined) Reflect.deleteProperty(process.env, keyEnv)
+          else process.env[keyEnv] = previousToken
+        }
+      },
+    }
+  })
+}
 
 runLiveWritePathContract('jsonl', LIVE_WRITE_BATCH_MAX_DELAY_MS, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-jsonl-live-'))

@@ -461,6 +461,14 @@ export class JsonlBackendTracker {
     return this.pending.has(id)
   }
 
+  /** Whether this process still owns any handle for one Session. */
+  hasOpenHandle(id: SessionId): boolean {
+    for (const handle of this.openHandles) {
+      if (handle.id === id) return true
+    }
+    return false
+  }
+
   /**
    * Join an already-started writer close before reading its stored history.
    * @param id - Session whose writer may still be draining.

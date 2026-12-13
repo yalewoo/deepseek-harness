@@ -23,6 +23,7 @@ import {
 } from './encoding.ts'
 import { detectImage, encodedAlphaIsCompatible, probeImage } from './image.ts'
 import { requireSharp } from './sharp.ts'
+import type { AttachmentCipher } from './attachment-crypto.ts'
 
 /** Transform version included in every cache and upload-index identity. */
 export const REQUEST_IMAGE_TRANSFORM_VERSION = 'request-image-v7'
@@ -166,9 +167,11 @@ async function readCached(
   target: ImageRequestTarget,
   expectedAlpha: boolean,
   signal?: AbortSignal,
+  cipher?: AttachmentCipher,
 ): Promise<VerifiedRequestImage | undefined> {
   try {
-    const data = new Uint8Array(await readFile(path, { signal }))
+    const stored = await readFile(path, { signal })
+    const data = new Uint8Array(cipher?.decrypt(stored) ?? stored)
     if (data.byteLength > target.maxImageBytes) return undefined
     const detected = await probeImage(data)
     if (detected.depth !== 'uchar' || detected.space !== 'srgb'
@@ -198,11 +201,11 @@ async function verifyRequestImage(
   return { ...image, hasAlpha: detected.hasAlpha }
 }
 
-async function writeCached(path: string, data: Uint8Array): Promise<void> {
+async function writeCached(path: string, data: Uint8Array, cipher?: AttachmentCipher): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
-    await writeFile(temporary, data, { mode: 0o600, flag: 'wx' })
+    await writeFile(temporary, cipher?.encrypt(data) ?? data, { mode: 0o600, flag: 'wx' })
     await rename(temporary, path)
   } finally {
     await rm(temporary, { force: true })
@@ -224,6 +227,7 @@ export async function readRequestImageFile(
   target: ImageRequestTarget,
   policy: RequestImageResizePolicy,
   signal?: AbortSignal,
+  cipher?: AttachmentCipher,
 ): Promise<RequestImageAttachment> {
   signal?.throwIfAborted()
   validateTarget(target)
@@ -231,13 +235,13 @@ export async function readRequestImageFile(
   const variantId = requestImageVariantId(attachment.ref, target, policy)
   const hash = String(variantId).slice('sha256:'.length)
   const path = cachePath(root, hash)
-  const cached = await readCached(path, target, source.hasAlpha, signal)
+  const cached = await readCached(path, target, source.hasAlpha, signal, cipher)
   const created = cached ?? await createRequestImage(attachment, target, source.hasAlpha, policy, signal)
   const version = cached ?? (created.data === attachment.data
     ? { ...created, hasAlpha: source.hasAlpha }
     : await verifyRequestImage(created, source.hasAlpha))
   signal?.throwIfAborted()
-  if (cached === undefined && version.data !== attachment.data) await writeCached(path, version.data)
+  if (cached === undefined && version.data !== attachment.data) await writeCached(path, version.data, cipher)
   return {
     variantId,
     attachment: attachment.ref,

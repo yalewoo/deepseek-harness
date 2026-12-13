@@ -125,6 +125,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     useContextMenuOpener: selector => selector(null),
     useShortcuts: select => select([]),
     useWorkspaceShortcuts: bindSnapshotSelector(controls.state),
+    useSessionBrowserScope: select => select(null),
     requestSearch: controls.search,
     requestAddWorkspace: controls.add,
     closeAddWorkspace: controls.closeAdd,

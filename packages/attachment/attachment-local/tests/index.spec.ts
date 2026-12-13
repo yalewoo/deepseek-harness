@@ -94,6 +94,7 @@ describe('local attachment service', () => {
       const ref = await service.saveImage({ data, mediaType: 'image/png' })
       await expect(service.readImage(ref)).resolves.toEqual({ ref, data })
       const hostPath = service.imageHostPath(ref)
+      if (hostPath === undefined) throw new Error('Unencrypted images must expose their local path')
       expect(hostPath).toBe(join(
         dshHome,
         'attachments',
@@ -109,6 +110,7 @@ describe('local attachment service', () => {
       const fileData = Uint8Array.of(0, 1, 2, 255)
       const fileRef = await service.saveFile({ data: fileData, name: 'notes.bin' })
       const filePath = service.fileHostPath(fileRef)
+      if (filePath === undefined) throw new Error('Unencrypted files must expose their local path')
       expect(filePath).toContain(join('files', String(fileRef.attachmentId).slice(7, 9)))
       await expect(readFile(filePath)).resolves.toEqual(Buffer.from(fileData))
 
@@ -116,7 +118,9 @@ describe('local attachment service', () => {
         data: (async function* (): AsyncIterable<Uint8Array> { yield fileData })(),
         name: 'stream.bin',
       })
-      await expect(readFile(service.fileHostPath(streamRef))).resolves.toEqual(Buffer.from(fileData))
+      const streamPath = service.fileHostPath(streamRef)
+      if (streamPath === undefined) throw new Error('Unencrypted streams must expose their local path')
+      await expect(readFile(streamPath)).resolves.toEqual(Buffer.from(fileData))
       const streamed: Uint8Array[] = []
       for await (const chunk of service.readFileStream(streamRef)) streamed.push(chunk)
       expect(Buffer.concat(streamed)).toEqual(Buffer.from(fileData))

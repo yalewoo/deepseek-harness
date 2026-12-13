@@ -19,6 +19,17 @@ import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 /** Group key for Sessions outside every Workspace. */
 export const UNGROUPED_KEY = ''
 
+/** Project browser visibility without mutating or retaining the Session catalog. */
+export function filterSessionList(list: SessionListState, scope: readonly SessionId[] | null): SessionListState {
+  if (scope === null) return list
+  const allowed = new Set<string>(scope)
+  return {
+    ...list,
+    ids: list.ids.filter(id => allowed.has(id)),
+    byId: Object.fromEntries(Object.entries(list.byId).filter(([id]) => allowed.has(id))),
+  }
+}
+
 /**
  * Resolve the Workspace browser group that owns one Session.
  * @param workspaces - authoritative Workspace membership.

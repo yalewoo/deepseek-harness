@@ -11,7 +11,9 @@ import type {
 } from '@deepseek-ai/dsh-attachment'
 import {
   publishImmutableAlias, publishImmutableObject, publishImmutableObjectStream,
+  publishPrivateImmutableObject, publishPrivateImmutableObjectStream,
 } from './store.ts'
+import type { AttachmentCipher } from './attachment-crypto.ts'
 
 const FILE_ID_PATTERN = /^sha256:([a-f0-9]{64})$/
 const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu
@@ -84,6 +86,34 @@ function storedFileObjectPath(root: string, sha256: string): string {
   return join(root, 'file-objects', sha256.slice(0, 2), sha256)
 }
 
+async function encryptedFileIdentity(
+  path: string,
+  cipher: AttachmentCipher,
+): Promise<{ sha256: string; bytes: number }> {
+  const hash = createHash('sha256')
+  let bytes = 0
+  const source = createReadStream(path, { highWaterMark: 1 << 16 }) as AsyncIterable<Buffer>
+  for await (const chunk of cipher.decryptStream(source)) {
+    hash.update(chunk)
+    bytes += chunk.byteLength
+  }
+  return { sha256: hash.digest('hex'), bytes }
+}
+
+async function verifyEncryptedFile(
+  path: string,
+  cipher: AttachmentCipher,
+  sha256: string,
+  bytes: number,
+): Promise<void> {
+  try {
+    const actual = await encryptedFileIdentity(path, cipher)
+    if (actual.sha256 !== sha256 || actual.bytes !== bytes) throw new Error('plaintext identity mismatch')
+  } catch (error) {
+    throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT', { cause: error })
+  }
+}
+
 /**
  * Commit one file byte-for-byte below a versioned attachment root.
  * @param root - absolute `DSH_HOME/attachments/v1` root.
@@ -103,6 +133,25 @@ export async function saveFileVerbatim(
   const objectPath = storedFileObjectPath(root, sha256)
   await publishImmutableObject(root, objectPath, input.data, sha256)
   await publishImmutableAlias(root, objectPath, storedFilePath(root, ref), sha256)
+  return ref
+}
+
+/** Commit one bounded file as authenticated user-token ciphertext. */
+export async function saveEncryptedFile(
+  root: string,
+  input: SaveFileAttachment,
+  cipher: AttachmentCipher,
+): Promise<FileAttachmentRef> {
+  const sha256 = createHash('sha256').update(input.data).digest('hex')
+  const ref: FileAttachmentRef = {
+    attachmentId: brandString<AttachmentId>(`sha256:${sha256}`),
+    name: fileLeafName(input.name),
+    bytes: input.data.byteLength,
+  }
+  const verify = (path: string): Promise<void> => verifyEncryptedFile(path, cipher, sha256, ref.bytes)
+  const objectPath = storedFileObjectPath(root, sha256)
+  await publishPrivateImmutableObject(root, objectPath, cipher.encrypt(input.data), verify)
+  await publishImmutableAlias(root, objectPath, storedFilePath(root, ref), sha256, verify)
   return ref
 }
 
@@ -139,6 +188,52 @@ export async function saveFileStreamVerbatim(
   return ref
 }
 
+/** Commit a streamed file as authenticated user-token ciphertext. */
+export async function saveEncryptedFileStream(
+  root: string,
+  input: SaveFileStreamAttachment,
+  cipher: AttachmentCipher,
+): Promise<FileAttachmentRef> {
+  const name = fileLeafName(input.name)
+  const hash = createHash('sha256')
+  let bytes = 0
+  let sha256: string | undefined
+  let ref: FileAttachmentRef | undefined
+  const plaintext = (async function* (): AsyncIterable<Uint8Array> {
+    for await (const chunk of input.data) {
+      input.signal?.throwIfAborted()
+      hash.update(chunk)
+      bytes += chunk.byteLength
+      yield chunk
+    }
+  })()
+  await publishPrivateImmutableObjectStream(
+    root,
+    cipher.encryptStream(plaintext),
+    () => {
+      sha256 = hash.digest('hex')
+      ref = {
+        attachmentId: brandString<AttachmentId>(`sha256:${sha256}`),
+        name,
+        bytes,
+      }
+      return storedFileObjectPath(root, sha256)
+    },
+    path => verifyEncryptedFile(path, cipher, sha256 as string, bytes),
+    input.signal,
+  )
+  input.signal?.throwIfAborted()
+  await publishImmutableAlias(
+    root,
+    storedFileObjectPath(root, sha256 as string),
+    storedFilePath(root, ref as FileAttachmentRef),
+    sha256 as string,
+    path => verifyEncryptedFile(path, cipher, sha256 as string, bytes),
+  )
+  input.signal?.throwIfAborted()
+  return ref as FileAttachmentRef
+}
+
 /**
  * Read one stored file in bounded chunks and verify its byte count and digest.
  * @param root - absolute `DSH_HOME/attachments/v1` root.
@@ -173,6 +268,43 @@ export async function* readFileStreamVerbatim(
       throw new AttachmentError('File attachment object is missing.', 'ATTACHMENT_NOT_FOUND')
     }
     throw new AttachmentError('Unable to read file attachment.', 'ATTACHMENT_READ_FAILED', { cause: error })
+  } finally {
+    stream.destroy()
+  }
+  signal?.throwIfAborted()
+  if (bytes !== ref.bytes || hash.digest('hex') !== sha256) {
+    throw new AttachmentError('Stored file attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
+  }
+}
+
+/** Read one encrypted file in bounded chunks and verify its plaintext identity. */
+export async function* readEncryptedFileStream(
+  root: string,
+  ref: FileAttachmentRef,
+  cipher: AttachmentCipher,
+  signal?: AbortSignal,
+): AsyncIterable<Uint8Array> {
+  signal?.throwIfAborted()
+  const sha256 = ensureFileReference(ref)
+  const stream = createReadStream(storedFilePath(root, ref), {
+    highWaterMark: 1 << 16,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  const hash = createHash('sha256')
+  let bytes = 0
+  try {
+    for await (const chunk of cipher.decryptStream(stream as AsyncIterable<Buffer>)) {
+      signal?.throwIfAborted()
+      hash.update(chunk)
+      bytes += chunk.byteLength
+      yield chunk
+    }
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      throw new AttachmentError('File attachment object is missing.', 'ATTACHMENT_NOT_FOUND')
+    }
+    throw new AttachmentError('Unable to authenticate file attachment.', 'ATTACHMENT_CORRUPT', { cause: error })
   } finally {
     stream.destroy()
   }

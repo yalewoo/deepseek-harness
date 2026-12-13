@@ -36,7 +36,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { DirectoryFlowOwnerProps, WorkspaceBrowserProps } from '../contract/slots.ts'
 import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
 import {
-  currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
+  currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, filterSessionList, orderByRecency, sessionSearchIndex, owningGroupKey,
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
@@ -828,6 +828,7 @@ function SearchResults({
   archivedFilter,
   query,
   remote,
+  sessionBrowserScope,
   resultLimit,
   usePanelInfo,
   useSessionAccess,
@@ -842,12 +843,14 @@ function SearchResults({
   query: string
   remote: RemoteSearchState
   resultLimit: number
+  sessionBrowserScope: readonly SessionId[] | null
 }) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
-  const list = useSessions(s => s)
+  const allSessions = useSessions(s => s)
+  const list = useMemo(() => filterSessionList(allSessions, sessionBrowserScope), [allSessions, sessionBrowserScope])
   const statuses = useSessionStatus(s => s)
   const currentRemote = remote.query === query
-    ? remote
+    ? { ...remote, items: remote.items.filter(item => sessionBrowserScope === null || sessionBrowserScope.includes(item.sessionId)) }
     : { query, status: 'loading' as const, items: [], hasMore: false }
   // The Session list republishes while replies run; each republish updates the
   // previous index so unchanged titles, labels, and ids keep their preparation.
@@ -956,6 +959,7 @@ export function WorkspaceBrowser({
   useHostInfo,
   useShortcuts,
   useWorkspaceShortcuts,
+  useSessionBrowserScope,
   requestSearch,
   requestAddWorkspace,
   closeAddWorkspace,
@@ -969,7 +973,9 @@ export function WorkspaceBrowser({
   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
   const shortcutState = useWorkspaceShortcuts(state => state)
   // Ordering remains live while the rail or search replaces the list body.
-  const list = useSessions(state => state)
+  const allSessions = useSessions(state => state)
+  const sessionBrowserScope = useSessionBrowserScope(scope => scope)
+  const list = useMemo(() => filterSessionList(allSessions, sessionBrowserScope), [allSessions, sessionBrowserScope])
   const storedWorkspaces = useWorkspaces(state => state.items)
   // The resolved name, not `t`, is the memo dependency: the bound seat keeps
   // its identity across a language switch.
@@ -1403,6 +1409,7 @@ export function WorkspaceBrowser({
               usePanelInfo={usePanelInfo}
               useSessionAccess={useSessionAccess}
               useSessions={useSessions}
+              sessionBrowserScope={sessionBrowserScope}
               useSessionStatus={useSessionStatus}
               open={openSearchResult}
               onUnarchive={onSessionUnarchive}

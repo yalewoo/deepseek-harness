@@ -292,6 +292,7 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
+    sessionBrowserScope: HostObservable<readonly SessionId[] | null>
   }
   /** Open the browser search and focus its input. */
   requestSearch: () => void

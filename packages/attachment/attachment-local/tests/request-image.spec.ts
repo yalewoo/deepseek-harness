@@ -74,7 +74,7 @@ describe('local request-image cache', () => {
 
       const reopened = new LocalAttachmentStore(new Context(), { dshHome })
       await expect(reopened.readImage(attachment)).resolves.toEqual(stored)
-      await expect(readFile(reopened.fileHostPath(file))).resolves.toEqual(Buffer.from(fileData))
+      await expect(readFile(reopened.fileHostPath(file)!)).resolves.toEqual(Buffer.from(fileData))
       await expect(reopened.readImageRequest(attachment, policy)).resolves.toEqual(initial)
       await expect(readFile(path)).resolves.toEqual(Buffer.from(initial.data))
       await expect(readdir(fallbackHome)).resolves.toEqual([])

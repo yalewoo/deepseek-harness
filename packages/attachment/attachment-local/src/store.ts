@@ -17,6 +17,7 @@ import { normalizeImage } from './normalization.ts'
 import type { NormalizationPolicy } from './normalization.ts'
 import { detectImage, probeImage } from './image.ts'
 import type { DetectedImage } from './image.ts'
+import type { AttachmentCipher } from './attachment-crypto.ts'
 
 const ID_PATTERN = /^sha256:([a-f0-9]{64})$/
 const durableHomes = new Set<string>()
@@ -200,6 +201,33 @@ export async function commitPreparedImageFile(
   return prepared.ref
 }
 
+/** Publish one prepared image as authenticated user-token ciphertext. */
+export async function commitPreparedEncryptedImageFile(
+  root: string,
+  prepared: PreparedImageFile,
+  cipher: AttachmentCipher,
+): Promise<ImageAttachmentRef> {
+  const sha256 = ensureReference(prepared.ref)
+  if (digest(prepared.data) !== sha256 || prepared.data.byteLength !== prepared.ref.bytes) {
+    throw new AttachmentError('Prepared attachment bytes do not match their reference.', 'ATTACHMENT_CORRUPT')
+  }
+  const verifyExisting = async (path: string): Promise<void> => {
+    try {
+      const plaintext = cipher.decrypt(await readFile(path))
+      if (digest(plaintext) !== sha256) throw new Error('plaintext digest mismatch')
+    } catch (error) {
+      throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT', { cause: error })
+    }
+  }
+  await publishPrivateImmutableObject(
+    root,
+    normalizedImagePath(root, prepared.ref),
+    cipher.encrypt(prepared.data),
+    verifyExisting,
+  )
+  return prepared.ref
+}
+
 /**
  * Publish one immutable content-addressed object below a versioned attachment
  * root: staged write, fsync, hard-link into place, digest-verified EEXIST
@@ -224,6 +252,22 @@ export async function publishImmutableObject(
     throw new AttachmentError('Attachment bytes do not match their publication digest.', 'ATTACHMENT_CORRUPT')
   }
   await publishStagedObject(root, target, staged)
+}
+
+/**
+ * Publish opaque bytes at a caller-defined immutable identity. Existing
+ * targets are accepted only after the caller authenticates their plaintext.
+ */
+export async function publishPrivateImmutableObject(
+  root: string,
+  target: string,
+  data: Uint8Array,
+  verifyExisting: (path: string) => Promise<void>,
+): Promise<void> {
+  const staged = await stageImmutableObject(root, (function* (): Iterable<Uint8Array> {
+    yield data
+  })())
+  await publishStagedObject(root, target, staged, verifyExisting)
 }
 
 /** Digest and byte count produced while streaming one immutable object to disk. */
@@ -261,6 +305,25 @@ export async function publishImmutableObjectStream(
   return { sha256: staged.sha256, bytes: staged.bytes }
 }
 
+/** Stream opaque bytes to a plaintext-identity path without buffering. */
+export async function publishPrivateImmutableObjectStream(
+  root: string,
+  data: AsyncIterable<Uint8Array>,
+  targetFor: () => string,
+  verifyExisting: (path: string) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const staged = await stageImmutableObject(root, data, signal)
+  let target: string
+  try {
+    target = targetFor()
+  } catch (error) {
+    await removeTemporary(staged.path)
+    throw error
+  }
+  await publishStagedObject(root, target, staged, verifyExisting)
+}
+
 /**
  * Publish another durable hard-link name for an existing immutable object.
  * @param root - absolute versioned attachment root.
@@ -273,6 +336,7 @@ export async function publishImmutableAlias(
   source: string,
   target: string,
   sha256: string,
+  verifyExisting?: (path: string) => Promise<void>,
 ): Promise<void> {
   const parent = dirname(target)
   try {
@@ -283,7 +347,8 @@ export async function publishImmutableAlias(
     } catch (error) {
       /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-      if (await digestFile(target) !== sha256) {
+      if (verifyExisting !== undefined) await verifyExisting(target)
+      else if (await digestFile(target) !== sha256) {
         throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
       }
     }
@@ -350,6 +415,7 @@ async function publishStagedObject(
   root: string,
   target: string,
   staged: StagedImmutableObject,
+  verifyExisting?: (path: string) => Promise<void>,
 ): Promise<void> {
   const parent = dirname(target)
   try {
@@ -359,7 +425,8 @@ async function publishStagedObject(
     } catch (error) {
       /* v8 ignore next -- Private same-filesystem directories make EEXIST the only recoverable link race. */
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-      if (await digestFile(target) !== staged.sha256) {
+      if (verifyExisting !== undefined) await verifyExisting(target)
+      else if (await digestFile(target) !== staged.sha256) {
         throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
       }
     }
@@ -447,6 +514,36 @@ export async function readImageFile(
   // The digest proves these are the exact bytes admission fully decoded, so
   // the read path only re-derives the header fields (no raster decode, no
   // per-request pixel amplification on history replay).
+  const metadata = await probeImage(data)
+  signal?.throwIfAborted()
+  if (metadata.mediaType !== ref.mediaType || data.byteLength !== ref.bytes
+    || metadata.width !== ref.width || metadata.height !== ref.height) {
+    throw new AttachmentError('Stored attachment metadata does not match its reference.', 'ATTACHMENT_CORRUPT')
+  }
+  return { ref, data }
+}
+
+/** Read, authenticate, and verify one encrypted content-addressed image. */
+export async function readEncryptedImageFile(
+  root: string,
+  ref: ImageAttachmentRef,
+  cipher: AttachmentCipher,
+  signal?: AbortSignal,
+): Promise<StoredImageAttachment> {
+  signal?.throwIfAborted()
+  const sha256 = ensureReference(ref)
+  let data: Uint8Array
+  try {
+    data = cipher.decrypt(await readFile(normalizedImagePath(root, ref), { signal }))
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      throw new AttachmentError('Attachment object is missing.', 'ATTACHMENT_NOT_FOUND')
+    }
+    throw new AttachmentError('Unable to authenticate image attachment.', 'ATTACHMENT_CORRUPT', { cause: error })
+  }
+  signal?.throwIfAborted()
+  if (digest(data) !== sha256) throw new AttachmentError('Stored attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
   const metadata = await probeImage(data)
   signal?.throwIfAborted()
   if (metadata.mediaType !== ref.mediaType || data.byteLength !== ref.bytes

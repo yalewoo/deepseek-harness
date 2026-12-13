@@ -19,7 +19,7 @@ import type { LexicalEditor } from 'lexical'
 import {
   $createRangeSelectionFromDom, $getAdjacentNode, $getSelection, $isElementNode, $isLineBreakNode, $isRangeSelection, $isTextNode,
   KEY_DOWN_COMMAND, MOVE_TO_END,
-  COMMAND_PRIORITY_CRITICAL, KEY_ARROW_DOWN_COMMAND, KEY_ARROW_UP_COMMAND, KEY_ENTER_COMMAND,
+  COMMAND_PRIORITY_CRITICAL, IS_ANDROID, KEY_ARROW_DOWN_COMMAND, KEY_ARROW_UP_COMMAND, KEY_ENTER_COMMAND,
   KEY_ESCAPE_COMMAND, KEY_SPACE_COMMAND, KEY_TAB_COMMAND, PASTE_COMMAND,
 } from 'lexical'
 import { mergeRegister } from '@lexical/utils'
@@ -230,12 +230,22 @@ export function registerComposerKeymap(editor: LexicalEditor, handlers: Composer
     composing = true
     syncComposition()
   }
-  const onCompositionEnd = (): void => {
+  const onCompositionEnd = (event: CompositionEvent): void => {
     composing = false
     composingUntil = Date.now() + 10
     // The native event can precede the committed draft, including an empty
     // cancellation. The callback also runs when no document text changed.
-    editor.update(() => {}, { onUpdate: syncComposition })
+    editor.update(() => {
+      if (!IS_ANDROID || event.data === '' || editor.isComposing()
+        || rootElement?.contains(rootElement.ownerDocument.activeElement) !== true) return
+      const selection = $getSelection()
+      // Some Android IMEs leave the confirmed candidate selected as a replacement range.
+      if ($isRangeSelection(selection) && !selection.isCollapsed() && selection.getTextContent() === event.data) {
+        const end = selection.isBackward() ? selection.anchor : selection.focus
+        selection.anchor.set(end.key, end.offset, end.type)
+        selection.focus.set(end.key, end.offset, end.type)
+      }
+    }, { onUpdate: syncComposition })
   }
   const recentlyComposing = (): boolean => composing || Date.now() < composingUntil
 
